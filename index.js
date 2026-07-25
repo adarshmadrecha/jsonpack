@@ -11,29 +11,57 @@ const TOKEN_EMPTY_STRING = -4;
 const TOKEN_UNDEFINED = -5;
 const TOKEN_DATE = -6;
 
+// Compact leaf tags: (index << 3) | kind  (always >= 0; tokens stay negative)
+const KIND_STRING = 1;
+const KIND_INTEGER = 2;
+const KIND_FLOAT = 3;
+const KIND_DATE = 4;
+
+const ENCODE_RE = /[+ |^%]/g;
+const NEEDS_ENCODE_RE = /[+ |^%]/;
+const ENCODE_MAP = {
+    ' ': '+',
+    '+': '%2B',
+    '|': '%7C',
+    '^': '%5E',
+    '%': '%25'
+};
+
+const DECODE_RE = /\+|%2B|%7C|%5E|%25/g;
+const DECODE_MAP = {
+    '+': ' ',
+    '%2B': '+',
+    '%7C': '|',
+    '%5E': '^',
+    '%25': '%'
+};
+
+// Cache common base36 encodings (dictionary indices are usually small)
+const BASE36_CACHE_SIZE = 2048;
+const BASE36_CACHE = new Array(BASE36_CACHE_SIZE);
+for (let i = 0; i < BASE36_CACHE_SIZE; i++) {
+    BASE36_CACHE[i] = i.toString(36).toUpperCase();
+}
+
 const _encode = (str) => {
     if (typeof str !== 'string') return str;
-    return str.replace(/[\+ \|\^\%]/g, (a) => ({
-        ' ' : '+',
-        '+' : '%2B',
-        '|' : '%7C',
-        '^' : '%5E',
-        '%' : '%25'
-    })[a]);
+    if (!NEEDS_ENCODE_RE.test(str)) return str;
+    ENCODE_RE.lastIndex = 0;
+    return str.replace(ENCODE_RE, (a) => ENCODE_MAP[a]);
 };
 
 const _decode = (str) => {
     if (typeof str !== 'string') return str;
-    return str.replace(/\+|%2B|%7C|%5E|%25/g, (a) => ({
-        '+' : ' ',
-        '%2B' : '+',
-        '%7C' : '|',
-        '%5E' : '^',
-        '%25' : '%'
-    })[a]);
+    // Fast path: most dictionary strings need no unescaping
+    if (str.indexOf('+') === -1 && str.indexOf('%') === -1) return str;
+    DECODE_RE.lastIndex = 0;
+    return str.replace(DECODE_RE, (a) => DECODE_MAP[a]);
 };
 
-const _base10To36 = (number) => Number.prototype.toString.call(number, 36).toUpperCase();
+const _base10To36 = (number) => {
+    if (number >= 0 && number < BASE36_CACHE_SIZE) return BASE36_CACHE[number];
+    return number.toString(36).toUpperCase();
+};
 const _base36To10 = (number) => parseInt(number, 36);
 
 const pack = (json, options = {}) => {
@@ -44,92 +72,94 @@ const pack = (json, options = {}) => {
 
     verbose && console.log('Creating empty dictionary');
     const dictionary = {
-        strings  : {},
-        integers : {},
-        floats   : {},
-        stringsLen  : 0,
-        integersLen : 0,
-        floatsLen   : 0
+        strings: Object.create(null),
+        integers: Object.create(null),
+        floats: Object.create(null),
+        stringsLen: 0,
+        integersLen: 0,
+        floatsLen: 0
     };
 
     verbose && console.log('Creating the AST');
     const ast = (function recursiveAstBuilder(item) {
         verbose && console.log('Calling recursiveAstBuilder with ' + JSON.stringify(item));
 
-        if (item === null) return { type: 'null', index: TOKEN_NULL };
-        if (typeof item === 'undefined') return { type: 'undefined', index: TOKEN_UNDEFINED };
+        if (item === null) return TOKEN_NULL;
+        if (typeof item === 'undefined') return TOKEN_UNDEFINED;
 
         if (item instanceof Date) {
             const encoded = _encode(item.toISOString());
-            if (encoded in dictionary.strings) {
-                return { type: 'date', index: dictionary.strings[encoded] };
-            }
+            const existing = dictionary.strings[encoded];
+            if (existing !== undefined) return (existing << 3) | KIND_DATE;
             const index = dictionary.stringsLen++;
             dictionary.strings[encoded] = index;
-            return { type: 'date', index };
+            return (index << 3) | KIND_DATE;
         }
 
         if (Array.isArray(item)) {
-            const ast = ['@'];
+            const node = new Array(item.length + 1);
+            node[0] = '@';
             for (let i = 0; i < item.length; i++) {
-                ast.push(recursiveAstBuilder(item[i]));
+                node[i + 1] = recursiveAstBuilder(item[i]);
             }
-            return ast;
+            return node;
         }
 
         const type = typeof item;
 
         if (type === 'object') {
-            const ast = ['$'];
-            for (const key in item) {
-                if (!Object.prototype.hasOwnProperty.call(item, key)) continue;
-                ast.push(recursiveAstBuilder(key));
-                ast.push(recursiveAstBuilder(item[key]));
+            const keys = Object.keys(item);
+            const node = new Array(keys.length * 2 + 1);
+            node[0] = '$';
+            let p = 1;
+            for (let k = 0; k < keys.length; k++) {
+                const key = keys[k];
+                node[p++] = recursiveAstBuilder(key);
+                node[p++] = recursiveAstBuilder(item[key]);
             }
-            return ast;
+            return node;
         }
 
-        if (item === '') return { type: 'empty', index: TOKEN_EMPTY_STRING };
+        if (item === '') return TOKEN_EMPTY_STRING;
 
         if (type === 'string') {
             const encoded = _encode(item);
-            if (encoded in dictionary.strings) {
-                return { type: 'strings', index: dictionary.strings[encoded] };
-            }
+            const existing = dictionary.strings[encoded];
+            if (existing !== undefined) return (existing << 3) | KIND_STRING;
             const index = dictionary.stringsLen++;
             dictionary.strings[encoded] = index;
-            return { type: 'strings', index };
+            return (index << 3) | KIND_STRING;
         }
 
         if (type === 'number' && item % 1 === 0) {
             const encoded = _base10To36(item);
-            if (encoded in dictionary.integers) {
-                return { type: 'integers', index: dictionary.integers[encoded] };
-            }
+            const existing = dictionary.integers[encoded];
+            if (existing !== undefined) return (existing << 3) | KIND_INTEGER;
             const index = dictionary.integersLen++;
             dictionary.integers[encoded] = index;
-            return { type: 'integers', index };
+            return (index << 3) | KIND_INTEGER;
         }
 
         if (type === 'number') {
             const key = String(item);
-            if (key in dictionary.floats) {
-                return { type: 'floats', index: dictionary.floats[key] };
-            }
+            const existing = dictionary.floats[key];
+            if (existing !== undefined) return (existing << 3) | KIND_FLOAT;
             const index = dictionary.floatsLen++;
             dictionary.floats[key] = index;
-            return { type: 'floats', index };
+            return (index << 3) | KIND_FLOAT;
         }
 
         if (type === 'boolean') {
-            return { type: 'boolean', index: item ? TOKEN_TRUE : TOKEN_FALSE };
+            return item ? TOKEN_TRUE : TOKEN_FALSE;
         }
 
         throw new Error('Unexpected argument of type ' + typeof item);
     })(json);
 
-    const stringLength  = dictionary.stringsLen;
+    const stringLength = dictionary.stringsLen;
     const integerLength = dictionary.integersLen;
+    const integerOffset = stringLength;
+    const floatOffset = stringLength + integerLength;
 
     verbose && console.log('Parsing the dictionary');
 
@@ -139,38 +169,63 @@ const pack = (json, options = {}) => {
         return arr;
     };
 
-    let packed = getSortedKeys(dictionary.strings,  dictionary.stringsLen).join('|');
-    packed += '^' + getSortedKeys(dictionary.integers, dictionary.integersLen).join('|');
-    packed += '^' + getSortedKeys(dictionary.floats,   dictionary.floatsLen).join('|');
+    // Structure parts collected then joined (avoids quadratic string concat)
+    const structureParts = [];
 
     verbose && console.log('Parsing the structure');
 
-    packed += '^' + (function recursiveParser(item) {
+    (function emitParts(item) {
         verbose && console.log('Calling recursiveParser with ' + JSON.stringify(item));
 
         if (Array.isArray(item)) {
-            let packed = item[0];
-            for (let i = 1; i < item.length; i++) {
-                packed += recursiveParser(item[i]) + '|';
+            structureParts.push(item[0]);
+            const last = item.length - 1;
+            for (let i = 1; i <= last; i++) {
+                emitParts(item[i]);
+                if (i !== last) structureParts.push('|');
             }
-            return (packed[packed.length - 1] === '|' ? packed.slice(0, -1) : packed) + ']';
+            structureParts.push(']');
+            return;
         }
 
-        const { type, index } = item;
+        if (item < 0) {
+            structureParts.push(String(item));
+            return;
+        }
 
-        if (type === 'strings')   return _base10To36(index);
-        if (type === 'integers')  return _base10To36(stringLength + index);
-        if (type === 'floats')    return _base10To36(stringLength + integerLength + index);
-        if (type === 'date')      return TOKEN_DATE + '|' + _base10To36(index);
-        if (type === 'boolean')   return index;
-        if (type === 'null')      return TOKEN_NULL;
-        if (type === 'undefined') return TOKEN_UNDEFINED;
-        if (type === 'empty')     return TOKEN_EMPTY_STRING;
+        const kind = item & 7;
+        const index = item >>> 3;
+
+        if (kind === KIND_STRING) {
+            structureParts.push(_base10To36(index));
+            return;
+        }
+        if (kind === KIND_INTEGER) {
+            structureParts.push(_base10To36(integerOffset + index));
+            return;
+        }
+        if (kind === KIND_FLOAT) {
+            structureParts.push(_base10To36(floatOffset + index));
+            return;
+        }
+        if (kind === KIND_DATE) {
+            structureParts.push(String(TOKEN_DATE), '|', _base10To36(index));
+            return;
+        }
 
         throw new TypeError('The item is alien!');
     })(ast);
 
     verbose && console.log('Ending parser');
+
+    const packed =
+        getSortedKeys(dictionary.strings, stringLength).join('|') +
+        '^' +
+        getSortedKeys(dictionary.integers, integerLength).join('|') +
+        '^' +
+        getSortedKeys(dictionary.floats, dictionary.floatsLen).join('|') +
+        '^' +
+        structureParts.join('');
 
     if (options.debug) return { dictionary, ast, packed };
     return packed;
@@ -184,25 +239,29 @@ const unpack = (packed, options = {}) => {
 
     let buffer = rawBuffers[0];
     if (buffer !== '') {
-        buffer.split('|').forEach((s) => dictionary.push(_decode(s)));
+        const parts = buffer.split('|');
+        for (let i = 0; i < parts.length; i++) dictionary.push(_decode(parts[i]));
     }
 
     buffer = rawBuffers[1];
     if (buffer !== '') {
-        buffer.split('|').forEach((s) => dictionary.push(_base36To10(s)));
+        const parts = buffer.split('|');
+        for (let i = 0; i < parts.length; i++) dictionary.push(_base36To10(parts[i]));
     }
 
     buffer = rawBuffers[2];
     if (buffer !== '') {
-        buffer.split('|').forEach((s) => dictionary.push(parseFloat(s)));
+        const parts = buffer.split('|');
+        for (let i = 0; i < parts.length; i++) dictionary.push(parseFloat(parts[i]));
     }
 
     options.verbose && console.log('Tokenizing the structure');
 
+    // Manual scan with base-36 accumulation (faster than slice-per-token for short indices)
     let number36 = '';
     const tokens = [];
     const raw = rawBuffers[3];
-    for (let i = 0, len = raw.length; i < len; i++) {
+    for (let i = 0, rawLen = raw.length; i < rawLen; i++) {
         const symbol = raw[i];
         if (symbol === '|' || symbol === '$' || symbol === '@' || symbol === ']') {
             if (number36) {
