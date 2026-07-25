@@ -34,7 +34,10 @@
     "index.d.ts"
   ],
   "scripts": {
-    "test": "mocha test/*.js"
+    "test": "mocha test/*.js",
+    "bench": "node --expose-gc benchmark/bench.js",
+    "bench:md": "node --expose-gc benchmark/bench.js --md",
+    "bench:json": "node --expose-gc benchmark/bench.js --json"
   },
   "devDependencies": {
     "mocha": "^10.4.0",
